@@ -17,7 +17,9 @@ if [[ $# -ne 2 ]]; then
     echo "Example: $0 \"ping google.com\" \"htop\""
     echo ""
     echo "Runs two commands simultaneously in tmux split screen (top/bottom layout)."
-    echo "Both commands are interrupted if Ctrl-C is pressed or if one command exits."
+    echo "Both commands are interrupted if Ctrl-C is pressed."
+    echo "If one command fails (non-zero exit), the other command is terminated."
+    echo "If one command succeeds, it waits for the other command to complete."
     echo "Script exits with error code if either command fails."
     exit 1
 fi
@@ -109,6 +111,9 @@ tmux split-window -v -t "$SESSION_NAME" bash -c "
 
 # Monitor script running in background
 {
+    cmd1_notified=false
+    cmd2_notified=false
+
     while true; do
         if [[ ! -f "$STATUS_FILE" ]]; then
             break
@@ -116,30 +121,46 @@ tmux split-window -v -t "$SESSION_NAME" bash -c "
 
         source "$STATUS_FILE"
 
-        # Check if one command finished and kill the other
-        if [[ "$cmd1_running" == "false" && "$cmd2_running" == "true" ]]; then
-            echo "Command 1 finished, terminating command 2..."
-            if [[ -f "$CMD2_PID_FILE" ]]; then
-                cmd2_pid=$(cat "$CMD2_PID_FILE" 2>/dev/null || echo "")
-                if [[ -n "$cmd2_pid" ]]; then
-                    kill -INT "$cmd2_pid" 2>/dev/null || true
+        # Check if command 1 finished
+        if [[ "$cmd1_running" == "false" && "$cmd1_notified" == "false" ]]; then
+            cmd1_notified=true
+            if [[ "$cmd1_exit_code" -eq 0 ]]; then
+                echo "Command 1 exited successfully (exit code: $cmd1_exit_code)"
+                echo "Waiting for command 2 to complete..."
+            else
+                echo "Command 1 failed (exit code: $cmd1_exit_code), terminating command 2..."
+                if [[ -f "$CMD2_PID_FILE" ]]; then
+                    cmd2_pid=$(cat "$CMD2_PID_FILE" 2>/dev/null || echo "")
+                    if [[ -n "$cmd2_pid" ]]; then
+                        kill -INT "$cmd2_pid" 2>/dev/null || true
+                    fi
                 fi
+                tmux send-keys -t "$SESSION_NAME:0.1" C-c 2>/dev/null || true
+                sed -i 's/cmd2_running=true/cmd2_running=false/' "$STATUS_FILE"
             fi
-            tmux send-keys -t "$SESSION_NAME:0.1" C-c 2>/dev/null || true
-            sed -i 's/cmd2_running=true/cmd2_running=false/' "$STATUS_FILE"
-            break
-        elif [[ "$cmd2_running" == "false" && "$cmd1_running" == "true" ]]; then
-            echo "Command 2 finished, terminating command 1..."
-            if [[ -f "$CMD1_PID_FILE" ]]; then
-                cmd1_pid=$(cat "$CMD1_PID_FILE" 2>/dev/null || echo "")
-                if [[ -n "$cmd1_pid" ]]; then
-                    kill -INT "$cmd1_pid" 2>/dev/null || true
+        fi
+
+        # Check if command 2 finished
+        if [[ "$cmd2_running" == "false" && "$cmd2_notified" == "false" ]]; then
+            cmd2_notified=true
+            if [[ "$cmd2_exit_code" -eq 0 ]]; then
+                echo "Command 2 exited successfully (exit code: $cmd2_exit_code)"
+                echo "Waiting for command 1 to complete..."
+            else
+                echo "Command 2 failed (exit code: $cmd2_exit_code), terminating command 1..."
+                if [[ -f "$CMD1_PID_FILE" ]]; then
+                    cmd1_pid=$(cat "$CMD1_PID_FILE" 2>/dev/null || echo "")
+                    if [[ -n "$cmd1_pid" ]]; then
+                        kill -INT "$cmd1_pid" 2>/dev/null || true
+                    fi
                 fi
+                tmux send-keys -t "$SESSION_NAME:0.0" C-c 2>/dev/null || true
+                sed -i 's/cmd1_running=true/cmd1_running=false/' "$STATUS_FILE"
             fi
-            tmux send-keys -t "$SESSION_NAME:0.0" C-c 2>/dev/null || true
-            sed -i 's/cmd1_running=true/cmd1_running=false/' "$STATUS_FILE"
-            break
-        elif [[ "$cmd1_running" == "false" && "$cmd2_running" == "false" ]]; then
+        fi
+
+        # Exit when both commands are done
+        if [[ "$cmd1_running" == "false" && "$cmd2_running" == "false" ]]; then
             break
         fi
 
@@ -201,6 +222,7 @@ if [[ -f "$STATUS_FILE" ]]; then
     fi
 fi
 
-echo "Commands completed successfully"
+echo ""
+echo "Both commands have completed."
 cleanup
 exit 0
