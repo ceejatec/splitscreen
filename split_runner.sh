@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Script to run two commands simultaneously in tmux split screen
-# Commands: "sleep 10" and "top"
+# Takes two commands as arguments and runs them in top/bottom split panes
 # Requirements:
 # - Both commands display in split screen
 # - Ctrl-C interrupts both commands
@@ -10,12 +10,28 @@
 
 set -euo pipefail
 
+# Check arguments
+if [[ $# -ne 2 ]]; then
+    echo "Usage: $0 \"<command1>\" \"<command2>\""
+    echo "Example: $0 \"sleep 10\" \"top\""
+    echo "Example: $0 \"ping google.com\" \"htop\""
+    echo ""
+    echo "Runs two commands simultaneously in tmux split screen (top/bottom layout)."
+    echo "Both commands are interrupted if Ctrl-C is pressed or if one command exits."
+    echo "Script exits with error code if either command fails."
+    exit 1
+fi
+
+# Store the commands
+COMMAND1="$1"
+COMMAND2="$2"
+
 # Session name
 SESSION_NAME="split_runner_$$"
 
 # PID files for tracking command processes
-SLEEP_PID_FILE="/tmp/sleep_pid_$$"
-TOP_PID_FILE="/tmp/top_pid_$$"
+CMD1_PID_FILE="/tmp/cmd1_pid_$$"
+CMD2_PID_FILE="/tmp/cmd2_pid_$$"
 STATUS_FILE="/tmp/status_$$"
 
 # Function to cleanup tmux session and temp files
@@ -23,17 +39,17 @@ cleanup() {
     echo "Cleaning up..."
 
     # Kill any remaining processes
-    if [[ -f "$SLEEP_PID_FILE" ]]; then
-        local sleep_pid=$(cat "$SLEEP_PID_FILE" 2>/dev/null || echo "")
-        if [[ -n "$sleep_pid" ]] && kill -0 "$sleep_pid" 2>/dev/null; then
-            kill "$sleep_pid" 2>/dev/null || true
+    if [[ -f "$CMD1_PID_FILE" ]]; then
+        local cmd1_pid=$(cat "$CMD1_PID_FILE" 2>/dev/null || echo "")
+        if [[ -n "$cmd1_pid" ]] && kill -0 "$cmd1_pid" 2>/dev/null; then
+            kill "$cmd1_pid" 2>/dev/null || true
         fi
     fi
 
-    if [[ -f "$TOP_PID_FILE" ]]; then
-        local top_pid=$(cat "$TOP_PID_FILE" 2>/dev/null || echo "")
-        if [[ -n "$top_pid" ]] && kill -0 "$top_pid" 2>/dev/null; then
-            kill "$top_pid" 2>/dev/null || true
+    if [[ -f "$CMD2_PID_FILE" ]]; then
+        local cmd2_pid=$(cat "$CMD2_PID_FILE" 2>/dev/null || echo "")
+        if [[ -n "$cmd2_pid" ]] && kill -0 "$cmd2_pid" 2>/dev/null; then
+            kill "$cmd2_pid" 2>/dev/null || true
         fi
     fi
 
@@ -43,7 +59,7 @@ cleanup() {
     fi
 
     # Clean up temp files
-    rm -f "$SLEEP_PID_FILE" "$TOP_PID_FILE" "$STATUS_FILE"
+    rm -f "$CMD1_PID_FILE" "$CMD2_PID_FILE" "$STATUS_FILE"
 }
 
 # Set up signal handlers
@@ -52,35 +68,37 @@ trap cleanup INT
 trap cleanup TERM
 
 # Initialize status file
-echo "sleep_running=true" > "$STATUS_FILE"
-echo "top_running=true" >> "$STATUS_FILE"
-echo "sleep_exit_code=0" >> "$STATUS_FILE"
-echo "top_exit_code=0" >> "$STATUS_FILE"
+echo "cmd1_running=true" > "$STATUS_FILE"
+echo "cmd2_running=true" >> "$STATUS_FILE"
+echo "cmd1_exit_code=0" >> "$STATUS_FILE"
+echo "cmd2_exit_code=0" >> "$STATUS_FILE"
 
-echo "Starting split screen runner..."
+echo "Starting split screen runner with commands:"
+echo "  Top pane: $COMMAND1"
+echo "  Bottom pane: $COMMAND2"
 
-# Create tmux session with sleep command
+# Create tmux session with first command
 tmux new-session -d -s "$SESSION_NAME" bash -c "
-    echo \$\$ > '$SLEEP_PID_FILE'
-    echo 'Starting sleep 10...'
-    sleep 10
+    echo \$\$ > '$CMD1_PID_FILE'
+    echo 'Starting command 1: $COMMAND1'
+    $COMMAND1
     EXIT_CODE=\$?
-    echo 'Sleep command finished with exit code:' \$EXIT_CODE
-    sed -i 's/sleep_running=true/sleep_running=false/' '$STATUS_FILE'
-    sed -i \"s/sleep_exit_code=0/sleep_exit_code=\$EXIT_CODE/\" '$STATUS_FILE'
+    echo 'Command 1 finished with exit code:' \$EXIT_CODE
+    sed -i 's/cmd1_running=true/cmd1_running=false/' '$STATUS_FILE'
+    sed -i \"s/cmd1_exit_code=0/cmd1_exit_code=\$EXIT_CODE/\" '$STATUS_FILE'
     echo 'Press any key to exit...'
     read -n 1
 "
 
-# Split window and run top command
-tmux split-window -h -t "$SESSION_NAME" bash -c "
-    echo \$\$ > '$TOP_PID_FILE'
-    echo 'Starting top...'
-    top
+# Split window vertically (top/bottom) and run second command
+tmux split-window -v -t "$SESSION_NAME" bash -c "
+    echo \$\$ > '$CMD2_PID_FILE'
+    echo 'Starting command 2: $COMMAND2'
+    $COMMAND2
     EXIT_CODE=\$?
-    echo 'Top command finished with exit code:' \$EXIT_CODE
-    sed -i 's/top_running=true/top_running=false/' '$STATUS_FILE'
-    sed -i \"s/top_exit_code=0/top_exit_code=\$EXIT_CODE/\" '$STATUS_FILE'
+    echo 'Command 2 finished with exit code:' \$EXIT_CODE
+    sed -i 's/cmd2_running=true/cmd2_running=false/' '$STATUS_FILE'
+    sed -i \"s/cmd2_exit_code=0/cmd2_exit_code=\$EXIT_CODE/\" '$STATUS_FILE'
     echo 'Press any key to exit...'
     read -n 1
 "
@@ -95,28 +113,29 @@ tmux split-window -h -t "$SESSION_NAME" bash -c "
         source "$STATUS_FILE"
 
         # Check if one command finished and kill the other
-        if [[ "$sleep_running" == "false" && "$top_running" == "true" ]]; then
-            echo "Sleep finished, terminating top..."
-            if [[ -f "$TOP_PID_FILE" ]]; then
-                top_pid=$(cat "$TOP_PID_FILE" 2>/dev/null || echo "")
-                if [[ -n "$top_pid" ]]; then
-                    kill -INT "$top_pid" 2>/dev/null || true
+        if [[ "$cmd1_running" == "false" && "$cmd2_running" == "true" ]]; then
+            echo "Command 1 finished, terminating command 2..."
+            if [[ -f "$CMD2_PID_FILE" ]]; then
+                cmd2_pid=$(cat "$CMD2_PID_FILE" 2>/dev/null || echo "")
+                if [[ -n "$cmd2_pid" ]]; then
+                    kill -INT "$cmd2_pid" 2>/dev/null || true
                 fi
             fi
-            tmux send-keys -t "$SESSION_NAME:0.1" 'q' 2>/dev/null || true
-            sed -i 's/top_running=true/top_running=false/' "$STATUS_FILE"
+            tmux send-keys -t "$SESSION_NAME:0.1" C-c 2>/dev/null || true
+            sed -i 's/cmd2_running=true/cmd2_running=false/' "$STATUS_FILE"
             break
-        elif [[ "$top_running" == "false" && "$sleep_running" == "true" ]]; then
-            echo "Top finished, terminating sleep..."
-            if [[ -f "$SLEEP_PID_FILE" ]]; then
-                sleep_pid=$(cat "$SLEEP_PID_FILE" 2>/dev/null || echo "")
-                if [[ -n "$sleep_pid" ]]; then
-                    kill -INT "$sleep_pid" 2>/dev/null || true
+        elif [[ "$cmd2_running" == "false" && "$cmd1_running" == "true" ]]; then
+            echo "Command 2 finished, terminating command 1..."
+            if [[ -f "$CMD1_PID_FILE" ]]; then
+                cmd1_pid=$(cat "$CMD1_PID_FILE" 2>/dev/null || echo "")
+                if [[ -n "$cmd1_pid" ]]; then
+                    kill -INT "$cmd1_pid" 2>/dev/null || true
                 fi
             fi
-            sed -i 's/sleep_running=true/sleep_running=false/' "$STATUS_FILE"
+            tmux send-keys -t "$SESSION_NAME:0.0" C-c 2>/dev/null || true
+            sed -i 's/cmd1_running=true/cmd1_running=false/' "$STATUS_FILE"
             break
-        elif [[ "$sleep_running" == "false" && "$top_running" == "false" ]]; then
+        elif [[ "$cmd1_running" == "false" && "$cmd2_running" == "false" ]]; then
             break
         fi
 
@@ -139,8 +158,8 @@ kill $MONITOR_PID 2>/dev/null || true
 if [[ -f "$STATUS_FILE" ]]; then
     source "$STATUS_FILE"
 
-    if [[ "$sleep_exit_code" -ne 0 || "$top_exit_code" -ne 0 ]]; then
-        echo "Error: One or both commands failed (sleep: $sleep_exit_code, top: $top_exit_code)"
+    if [[ "$cmd1_exit_code" -ne 0 || "$cmd2_exit_code" -ne 0 ]]; then
+        echo "Error: One or both commands failed (cmd1: $cmd1_exit_code, cmd2: $cmd2_exit_code)"
         cleanup
         exit 1
     fi
