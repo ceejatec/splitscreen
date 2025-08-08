@@ -33,6 +33,8 @@ SESSION_NAME="split_runner_$$"
 CMD1_PID_FILE="/tmp/cmd1_pid_$$"
 CMD2_PID_FILE="/tmp/cmd2_pid_$$"
 STATUS_FILE="/tmp/status_$$"
+CMD1_OUTPUT_FILE="/tmp/cmd1_output_$$"
+CMD2_OUTPUT_FILE="/tmp/cmd2_output_$$"
 
 # Function to cleanup tmux session and temp files
 cleanup() {
@@ -59,7 +61,7 @@ cleanup() {
     fi
 
     # Clean up temp files
-    rm -f "$CMD1_PID_FILE" "$CMD2_PID_FILE" "$STATUS_FILE"
+    rm -f "$CMD1_PID_FILE" "$CMD2_PID_FILE" "$STATUS_FILE" "$CMD1_OUTPUT_FILE" "$CMD2_OUTPUT_FILE"
 }
 
 # Set up signal handlers
@@ -81,8 +83,9 @@ echo "  Bottom pane: $COMMAND2"
 tmux new-session -d -s "$SESSION_NAME" bash -c "
     echo \$\$ > '$CMD1_PID_FILE'
     echo 'Starting command 1: $COMMAND1'
-    $COMMAND1
-    EXIT_CODE=\$?
+    # Run command and capture output
+    ($COMMAND1) 2>&1 | tee '$CMD1_OUTPUT_FILE'
+    EXIT_CODE=\${PIPESTATUS[0]}
     echo 'Command 1 finished with exit code:' \$EXIT_CODE
     sed -i 's/cmd1_running=true/cmd1_running=false/' '$STATUS_FILE'
     sed -i \"s/cmd1_exit_code=0/cmd1_exit_code=\$EXIT_CODE/\" '$STATUS_FILE'
@@ -94,8 +97,9 @@ tmux new-session -d -s "$SESSION_NAME" bash -c "
 tmux split-window -v -t "$SESSION_NAME" bash -c "
     echo \$\$ > '$CMD2_PID_FILE'
     echo 'Starting command 2: $COMMAND2'
-    $COMMAND2
-    EXIT_CODE=\$?
+    # Run command and capture output
+    ($COMMAND2) 2>&1 | tee '$CMD2_OUTPUT_FILE'
+    EXIT_CODE=\${PIPESTATUS[0]}
     echo 'Command 2 finished with exit code:' \$EXIT_CODE
     sed -i 's/cmd2_running=true/cmd2_running=false/' '$STATUS_FILE'
     sed -i \"s/cmd2_exit_code=0/cmd2_exit_code=\$EXIT_CODE/\" '$STATUS_FILE'
@@ -148,8 +152,8 @@ MONITOR_PID=$!
 # Attach to tmux session (this blocks until user exits or session ends)
 tmux attach-session -t "$SESSION_NAME"
 
-# Wait a moment for status to update
-sleep 2
+# Wait a moment for status to update and output files to be written
+sleep 3
 
 # Kill monitor if still running
 kill $MONITOR_PID 2>/dev/null || true
@@ -159,7 +163,39 @@ if [[ -f "$STATUS_FILE" ]]; then
     source "$STATUS_FILE"
 
     if [[ "$cmd1_exit_code" -ne 0 || "$cmd2_exit_code" -ne 0 ]]; then
-        echo "Error: One or both commands failed (cmd1: $cmd1_exit_code, cmd2: $cmd2_exit_code)"
+        echo ""
+        echo "=========================================="
+        echo "ERROR: One or both commands failed!"
+        echo "Command 1 exit code: $cmd1_exit_code"
+        echo "Command 2 exit code: $cmd2_exit_code"
+        echo "=========================================="
+        echo ""
+
+        # Display output of failed command(s)
+        if [[ "$cmd1_exit_code" -ne 0 ]]; then
+            echo "========================================"
+            echo "OUTPUT OF FAILED COMMAND 1: $COMMAND1"
+            echo "========================================"
+            if [[ -f "$CMD1_OUTPUT_FILE" && -s "$CMD1_OUTPUT_FILE" ]]; then
+                cat "$CMD1_OUTPUT_FILE"
+            else
+                echo "(No output captured or file empty)"
+            fi
+            echo ""
+        fi
+
+        if [[ "$cmd2_exit_code" -ne 0 ]]; then
+            echo "========================================"
+            echo "OUTPUT OF FAILED COMMAND 2: $COMMAND2"
+            echo "========================================"
+            if [[ -f "$CMD2_OUTPUT_FILE" && -s "$CMD2_OUTPUT_FILE" ]]; then
+                cat "$CMD2_OUTPUT_FILE"
+            else
+                echo "(No output captured or file empty)"
+            fi
+            echo ""
+        fi
+
         cleanup
         exit 1
     fi
