@@ -17,11 +17,10 @@ import os
 import sys
 import time
 import threading
-import tempfile
 import signal
 import subprocess
-from pathlib import Path
-from typing import Optional, Tuple
+import io
+from typing import Optional, List
 
 try:
     import libtmux
@@ -30,35 +29,32 @@ except ImportError:
     sys.exit(1)
 
 
+class SimpleCommandTracker:
+    """Simple tracker for command state"""
+    
+    def __init__(self):
+        self.exit_code: Optional[int] = None
+
+
 class SplitRunner:
     def __init__(self, command1: str, command2: str):
         self.command1 = command1
         self.command2 = command2
         self.session_name = f"split_runner_{os.getpid()}"
-
-        # Create temporary files for tracking
-        self.temp_dir = Path(tempfile.gettempdir())
-        self.pid_suffix = str(os.getpid())
-
-        self.cmd1_pid_file = self.temp_dir / f"cmd1_pid_{self.pid_suffix}"
-        self.cmd2_pid_file = self.temp_dir / f"cmd2_pid_{self.pid_suffix}"
-        self.status_file = self.temp_dir / f"status_{self.pid_suffix}"
-        self.cmd1_output_file = self.temp_dir / f"cmd1_output_{self.pid_suffix}"
-        self.cmd2_output_file = self.temp_dir / f"cmd2_output_{self.pid_suffix}"
-
-        # Initialize status
-        self.cmd1_running = True
-        self.cmd2_running = True
-        self.cmd1_exit_code = 0
-        self.cmd2_exit_code = 0
+        
+        # Command trackers
+        self.cmd1_tracker = SimpleCommandTracker()
+        self.cmd2_tracker = SimpleCommandTracker()
+        
+        # State tracking
         self.cmd1_notified = False
         self.cmd2_notified = False
-
+        
         self.server = None
         self.session = None
         self.monitor_thread = None
         self.cleanup_done = False
-
+        
         # Set up signal handlers
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
@@ -68,161 +64,137 @@ class SplitRunner:
         try:
             print("\nReceived interrupt signal, cleaning up...")
         except RuntimeError:
-            # Handle reentrant call issues during cleanup
             pass
         self.cleanup()
         sys.exit(1)
 
     def cleanup(self):
-        """Clean up tmux session and temporary files"""
+        """Clean up tmux session"""
         if self.cleanup_done:
             return
-
+            
         self.cleanup_done = True
         print("Cleaning up...")
-
+        
         try:
-            # Kill any remaining processes
-            self._kill_process_from_file(self.cmd1_pid_file)
-            self._kill_process_from_file(self.cmd2_pid_file)
-
             # Kill tmux session
             if self.session:
                 try:
                     self.session.kill()
                 except:
                     pass
-
-            # Clean up temp files
-            for temp_file in [self.cmd1_pid_file, self.cmd2_pid_file, self.status_file,
-                            self.cmd1_output_file, self.cmd2_output_file]:
-                try:
-                    temp_file.unlink(missing_ok=True)
-                except:
-                    pass
-
+                    
         except Exception as e:
             print(f"Warning: Error during cleanup: {e}")
 
-    def _kill_process_from_file(self, pid_file: Path):
-        """Kill process whose PID is stored in file"""
-        try:
-            if pid_file.exists():
-                pid = int(pid_file.read_text().strip())
-                os.kill(pid, signal.SIGINT)
-        except (ValueError, ProcessLookupError, OSError):
-            pass
-
-    def _write_status_file(self):
-        """Write current status to file"""
-        try:
-            status_content = f"""cmd1_running={str(self.cmd1_running).lower()}
-cmd2_running={str(self.cmd2_running).lower()}
-cmd1_exit_code={self.cmd1_exit_code}
-cmd2_exit_code={self.cmd2_exit_code}
-"""
-            self.status_file.write_text(status_content)
-        except Exception:
-            pass
-
-    def _create_command_script(self, command: str, cmd_num: int) -> str:
-        """Create a bash script that runs the command with output capture"""
-        pid_file = self.cmd1_pid_file if cmd_num == 1 else self.cmd2_pid_file
-        output_file = self.cmd1_output_file if cmd_num == 1 else self.cmd2_output_file
-
-        script = f'''#!/bin/bash
-echo $$ > '{pid_file}'
-echo 'Starting command {cmd_num}: {command}'
-# Run command and capture output
-({command}) 2>&1 | tee '{output_file}'
-EXIT_CODE=${{PIPESTATUS[0]}}
-echo "Command {cmd_num} finished with exit code: $EXIT_CODE"
-# Update status file
-sed -i 's/cmd{cmd_num}_running=true/cmd{cmd_num}_running=false/' '{self.status_file}'
-sed -i "s/cmd{cmd_num}_exit_code=0/cmd{cmd_num}_exit_code=$EXIT_CODE/" '{self.status_file}'
-echo 'Press any key to exit...'
-read -n 1
-'''
-        return script
-
-    def _monitor_commands(self):
-        """Monitor command completion and handle conditional termination"""
-        while self.cmd1_running or self.cmd2_running:
+    def _monitor_tmux_panes(self):
+        """Monitor tmux panes for command completion and handle conditional termination"""
+        pane1_finished = False
+        pane2_finished = False
+        pane1_exit_code = None
+        pane2_exit_code = None
+        
+        while True:
             try:
-                if self.status_file.exists():
-                    # Read status from file
-                    status_content = self.status_file.read_text()
-                    for line in status_content.strip().split('\n'):
-                        if '=' in line:
-                            key, value = line.split('=', 1)
-                            if key == 'cmd1_running':
-                                self.cmd1_running = value == 'true'
-                            elif key == 'cmd2_running':
-                                self.cmd2_running = value == 'true'
-                            elif key == 'cmd1_exit_code':
-                                try:
-                                    self.cmd1_exit_code = int(value) if value else 0
-                                except ValueError:
-                                    self.cmd1_exit_code = 0
-                            elif key == 'cmd2_exit_code':
-                                try:
-                                    self.cmd2_exit_code = int(value) if value else 0
-                                except ValueError:
-                                    self.cmd2_exit_code = 0
-
-                # Check if command 1 finished
-                if not self.cmd1_running and not self.cmd1_notified:
-                    self.cmd1_notified = True
-                    if self.cmd1_exit_code == 0:
-                        print(f"Command 1 exited successfully (exit code: {self.cmd1_exit_code})")
-                        print("Waiting for command 2 to complete...")
-                    else:
-                        print(f"Command 1 failed (exit code: {self.cmd1_exit_code}), terminating command 2...")
-                        self._terminate_command(2)
-                        self.cmd2_running = False
-
-                # Check if command 2 finished
-                if not self.cmd2_running and not self.cmd2_notified:
-                    self.cmd2_notified = True
-                    if self.cmd2_exit_code == 0:
-                        print(f"Command 2 exited successfully (exit code: {self.cmd2_exit_code})")
-                        print("Waiting for command 1 to complete...")
-                    else:
-                        print(f"Command 2 failed (exit code: {self.cmd2_exit_code}), terminating command 1...")
-                        self._terminate_command(1)
-                        self.cmd1_running = False
-
-                # Exit when both commands are done
-                if not self.cmd1_running and not self.cmd2_running:
+                if not self.session:
                     break
-
-                time.sleep(1)
-
+                    
+                window = self.session.windows[0]
+                panes = window.panes
+                
+                if len(panes) < 2:
+                    time.sleep(0.5)
+                    continue
+                
+                pane1, pane2 = panes[0], panes[1]
+                
+                # Check pane 1 status
+                if not pane1_finished:
+                    # Capture pane content to check for completion
+                    content = pane1.capture_pane()
+                    
+                    # Look for shell prompt or command completion indicators
+                    if self._is_pane_idle(pane1):
+                        pane1_finished = True
+                        pane1_exit_code = self._get_last_exit_code(pane1)
+                        
+                        if not self.cmd1_notified:
+                            self.cmd1_notified = True
+                            if pane1_exit_code == 0:
+                                print(f"Command 1 exited successfully (exit code: {pane1_exit_code})")
+                                print("Waiting for command 2 to complete...")
+                            else:
+                                print(f"Command 1 failed (exit code: {pane1_exit_code}), terminating command 2...")
+                                pane2.send_keys('C-c', enter=False)
+                
+                # Check pane 2 status  
+                if not pane2_finished:
+                    if self._is_pane_idle(pane2):
+                        pane2_finished = True
+                        pane2_exit_code = self._get_last_exit_code(pane2)
+                        
+                        if not self.cmd2_notified:
+                            self.cmd2_notified = True
+                            if pane2_exit_code == 0:
+                                print(f"Command 2 exited successfully (exit code: {pane2_exit_code})")
+                                print("Waiting for command 1 to complete...")
+                            else:
+                                print(f"Command 2 failed (exit code: {pane2_exit_code}), terminating command 1...")
+                                pane1.send_keys('C-c', enter=False)
+                
+                # Store exit codes for final results
+                if pane1_finished:
+                    self.cmd1_tracker.exit_code = pane1_exit_code
+                if pane2_finished:
+                    self.cmd2_tracker.exit_code = pane2_exit_code
+                
+                # Exit when both panes are done
+                if pane1_finished and pane2_finished:
+                    break
+                    
+                time.sleep(1)  # Check every second
+                
             except Exception as e:
                 print(f"Monitor error: {e}")
                 break
-
-    def _terminate_command(self, cmd_num: int):
-        """Terminate a specific command"""
+    
+    def _is_pane_idle(self, pane) -> bool:
+        """Check if a pane is idle (command finished)"""
         try:
-            if cmd_num == 1:
-                self._kill_process_from_file(self.cmd1_pid_file)
-                pane_id = f"{self.session_name}:0.0"
-            else:
-                self._kill_process_from_file(self.cmd2_pid_file)
-                pane_id = f"{self.session_name}:0.1"
+            # Get pane information - if there's no active process, it's idle
+            pane_info = pane.server.cmd('list-panes', '-t', pane.session.id, '-F', '#{pane_pid}:#{pane_current_command}')
+            for line in pane_info.stdout:
+                if pane.id in line and ('bash' in line or 'zsh' in line or 'sh' in line):
+                    return True
+            return False
+        except:
+            return False
+    
+    def _get_last_exit_code(self, pane) -> int:
+        """Get the last exit code from a pane"""
+        try:
+            # Send command to get last exit code
+            pane.send_keys('echo "LAST_EXIT_CODE:$?"', enter=True)
+            time.sleep(0.5)
+            
+            # Capture the output
+            content = pane.capture_pane()
+            lines = content.split('\n')
+            
+            # Look for our exit code marker
+            for line in reversed(lines):
+                if 'LAST_EXIT_CODE:' in line:
+                    exit_code_str = line.split('LAST_EXIT_CODE:')[1].strip()
+                    try:
+                        return int(exit_code_str)
+                    except ValueError:
+                        pass
+            
+            return 0  # Default to success if we can't determine
+        except:
+            return 0
 
-            # Send Ctrl-C to the pane
-            if self.session:
-                try:
-                    window = self.session.windows[0]
-                    pane = window.panes[cmd_num - 1]
-                    pane.send_keys('C-c', enter=False)
-                except:
-                    pass
 
-        except Exception as e:
-            print(f"Error terminating command {cmd_num}: {e}")
 
     def run(self) -> int:
         """Run the split screen commands"""
@@ -230,10 +202,7 @@ read -n 1
             print("Starting split screen runner with commands:")
             print(f"  Top pane: {self.command1}")
             print(f"  Bottom pane: {self.command2}")
-
-            # Initialize status file
-            self._write_status_file()
-
+            
             # Create tmux server and session
             self.server = libtmux.Server()
             self.session = self.server.new_session(
@@ -241,35 +210,32 @@ read -n 1
                 kill_session=True,
                 attach=False
             )
-
+            
             # Get the default window and pane
             window = self.session.windows[0]
             pane1 = window.panes[0]
-
-            # Create command scripts
-            cmd1_script = self._create_command_script(self.command1, 1)
-            cmd2_script = self._create_command_script(self.command2, 2)
-
-            # Run first command in top pane
-            pane1.send_keys(cmd1_script, enter=True)
-
-            # Split window vertically (top/bottom) and run second command
+            
+            # Run the actual commands in tmux panes (this is the right way)
+            pane1.send_keys(self.command1, enter=True)
+            
+            # Split window and run second command
             pane2 = window.split()
-            pane2.send_keys(cmd2_script, enter=True)
-
-            # Start monitoring thread
-            self.monitor_thread = threading.Thread(target=self._monitor_commands, daemon=True)
+            pane2.send_keys(self.command2, enter=True)
+            
+            # Start background monitoring of pane processes
+            self.monitor_thread = threading.Thread(target=self._monitor_tmux_panes, daemon=True)
             self.monitor_thread.start()
-
+            
             # Attach to session (this blocks until user exits)
             self.session.attach()
-
+            
             # Wait for monitoring to complete
-            time.sleep(3)
-
+            if self.monitor_thread.is_alive():
+                self.monitor_thread.join(timeout=5)
+            
             # Check final results
             return self._handle_final_results()
-
+            
         except KeyboardInterrupt:
             print("\nInterrupted by user")
             return 1
@@ -281,38 +247,55 @@ read -n 1
 
     def _handle_final_results(self) -> int:
         """Handle final exit codes and display error output if needed"""
-        if self.cmd1_exit_code != 0 or self.cmd2_exit_code != 0:
+        cmd1_exit = self.cmd1_tracker.exit_code or 0
+        cmd2_exit = self.cmd2_tracker.exit_code or 0
+        
+        if cmd1_exit != 0 or cmd2_exit != 0:
             print()
             print("=" * 42)
             print("ERROR: One or both commands failed!")
-            print(f"Command 1 exit code: {self.cmd1_exit_code}")
-            print(f"Command 2 exit code: {self.cmd2_exit_code}")
+            print(f"Command 1 exit code: {cmd1_exit}")
+            print(f"Command 2 exit code: {cmd2_exit}")
             print("=" * 42)
             print()
-
-            # Display output of failed command(s)
-            if self.cmd1_exit_code != 0:
-                print("=" * 40)
-                print(f"OUTPUT OF FAILED COMMAND 1: {self.command1}")
-                print("=" * 40)
-                if self.cmd1_output_file.exists() and self.cmd1_output_file.stat().st_size > 0:
-                    print(self.cmd1_output_file.read_text())
-                else:
-                    print("(No output captured or file empty)")
-                print()
-
-            if self.cmd2_exit_code != 0:
-                print("=" * 40)
-                print(f"OUTPUT OF FAILED COMMAND 2: {self.command2}")
-                print("=" * 40)
-                if self.cmd2_output_file.exists() and self.cmd2_output_file.stat().st_size > 0:
-                    print(self.cmd2_output_file.read_text())
-                else:
-                    print("(No output captured or file empty)")
-                print()
-
+            
+            # Capture pane contents for failed commands
+            try:
+                if self.session and len(self.session.windows[0].panes) >= 2:
+                    pane1, pane2 = self.session.windows[0].panes[0], self.session.windows[0].panes[1]
+                    
+                    if cmd1_exit != 0:
+                        print("=" * 40)
+                        print(f"OUTPUT OF FAILED COMMAND 1: {self.command1}")
+                        print("=" * 40)
+                        try:
+                            output = pane1.capture_pane()
+                            if output.strip():
+                                print(output)
+                            else:
+                                print("(No output captured)")
+                        except:
+                            print("(Could not capture output)")
+                        print()
+                    
+                    if cmd2_exit != 0:
+                        print("=" * 40)
+                        print(f"OUTPUT OF FAILED COMMAND 2: {self.command2}")
+                        print("=" * 40)
+                        try:
+                            output = pane2.capture_pane()
+                            if output.strip():
+                                print(output)
+                            else:
+                                print("(No output captured)")
+                        except:
+                            print("(Could not capture output)")
+                        print()
+            except Exception as e:
+                print(f"Could not capture pane output: {e}")
+            
             return 1
-
+        
         print()
         print("Both commands have completed.")
         return 0
